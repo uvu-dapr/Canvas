@@ -28,6 +28,7 @@ date until it is built again.
     python3 deck_pair.py mirror  <Base-Linked.pptx | folder> [--dry]  every link into the PowerPoint mirror; Canvas copies to GitHub
     python3 deck_pair.py place   <Base-Linked.pptx> <slide> <new picture> [--old <file>]  a new picture onto a slide, by link
     python3 deck_pair.py sync                                    refresh the mirror's clones whose files changed
+    python3 deck_pair.py finddeck <class folder> <words>         the 3 slides of that class's decks that best match the words
     python3 deck_pair.py unique [folder]                         slide pictures still linked to GitHub: ChatGPT's next work
 
 Mirror (Adam, 2026-10-02: "get them all working with the linked ... so they actually open and show the images").
@@ -128,6 +129,9 @@ def fix_ns(x):
     root = m.group(0); add = "".join(' xmlns:%s="%s"' % (k, v) for k, v in NS.items() if ("<%s:" % k in x or " %s:" % k in x) and "xmlns:%s=" % k not in root)
     return x if not add else x.replace(root, root[:-1] + add + ">", 1) if not root.endswith("/>") else x
 
+WROTE = []   # decks written in this run (plain_failure's words)
+ARCHIVED = []   # their copies in Archive made in this run
+
 def write(path, infos, data):
     for n in list(data):
         if re.match(r"ppt/slides/slide\d+\.xml$", n): data[n] = fix_ns(data[n].decode("utf-8")).encode("utf-8")
@@ -139,6 +143,7 @@ def write(path, infos, data):
         for n in data:
             if n not in done: o.writestr(n, data[n])
     tmp = path + ".building"; open(tmp, "wb").write(buf.getvalue()); os.replace(tmp, path)
+    WROTE.append(path)   # Ask 1080: a failure after this says the deck may have changed
 
 def slide_order(data):
     pres = data["ppt/presentation.xml"].decode("utf-8"); rels = data["ppt/_rels/presentation.xml.rels"].decode("utf-8")
@@ -382,6 +387,126 @@ def remove_reference_slides(data):
     data["ppt/presentation.xml"] = pres.encode("utf-8"); data["ppt/_rels/presentation.xml.rels"] = prels.encode("utf-8"); data["[Content_Types].xml"] = ct.encode("utf-8")
     return k, counts
 
+# ---------------------------------------------------------------- already placed, and which picture (Ask 1080, Fri Nov 20 2026)
+# Adam, on One at a Time: "These are some interesting things that need my attention that I would think it could solve
+# itself." Three of his cards were pictures the deck already showed (a brief's slide number goes stale once picture
+# slides are added before it), and one was a slide with two pictures where one had the new picture's own name.
+
+def deck_links(data, linked):
+    """Every linked picture the slides show, in show order: [(slide number, relationship, target, real path)]"""
+    out = []
+    for n, (_, sx) in enumerate(slide_order(data), 1):
+        body = data.get(sx, b"").decode("utf-8", "ignore")
+        for r in re.findall(r"<Relationship [^>]*/>", data.get(rels_name(sx), b"").decode("utf-8", "ignore")):
+            if 'relationships/image"' not in r or 'TargetMode="External"' not in r: continue
+            lid = re.search(r'Id="([^"]+)"', r).group(1)
+            if 'r:link="%s"' % lid not in body: continue
+            t = re.search(r'Target="([^"]+)"', r).group(1)
+            out.append((n, r, t, os.path.abspath(link_target_path(linked, t))))
+    return out
+
+def same_picture(a, b):
+    """The same file, or two files holding the same picture"""
+    try:
+        if os.path.abspath(a) == os.path.abspath(b): return True
+        return os.path.getsize(a) == os.path.getsize(b) and sha(open(a, "rb").read()) == sha(open(b, "rb").read())
+    except OSError: return False
+
+def deck_copy_name(linked, new):
+    """The name the deck's own copy of a picture has: Images/<Base>-<name> (a name that already starts so keeps it)"""
+    b = os.path.basename(new); base = base_of(linked)
+    return b if b.startswith(base + "-") else base + "-" + b
+
+def already_on(data, linked, new, near=None):
+    """Slides that already show this very picture (a link to its file, or to the deck's copy holding the same picture).
+    With near (the slide asked for), only a slide within 3 of it, or one whose title is that slide's title or holds
+    every word of the picture's name, counts: the same picture far off on an unrelated slide is not this one placed."""
+    names = {os.path.basename(new), deck_copy_name(linked, new)}
+    hits = sorted({n for n, _, _, real in deck_links(data, linked) if os.path.basename(real) in names and same_picture(real, new)})
+    if near is None: return hits
+    order = slide_order(data)
+    def title(k): return slide_title(data[order[k - 1][1]].decode("utf-8", "ignore")) if 1 <= k <= len(order) else ""
+    want = name_words(new, base_of(linked)); asked = title(near).strip().lower()
+    return [k for k in hits if abs(k - near) <= 3 or (asked and title(k).strip().lower() == asked) or (len(want) >= 2 and want <= name_words(title(k)))]
+
+STOP = set("a an and the of to in on for with vs versus is are at by from or its it as how what why".split())
+def name_words(s, base=""):
+    """The words of a file name or a line of text, without the deck's base name and small words"""
+    s = os.path.splitext(os.path.basename(s))[0] if re.search(r"\.(png|jpe?g|gif|svg|tiff?)$", s, re.I) else s
+    if base and s.startswith(base + "-"): s = s[len(base) + 1:]
+    drop = set(w.lower() for w in re.split(r"[^A-Za-z0-9]+", base) if w)
+    return {w.lower() for w in re.split(r"[^A-Za-z0-9]+", s) if w and w.lower() not in STOP and w.lower() not in drop and not w.isdigit()}
+
+def pick_replaced(linked, body, links, new, replaces=None, words=""):
+    """Which of a slide's two or more linked pictures a new one replaces, only on a clear winner. The rule, in order:
+    1. the picture with the new one's own name (or the deck's copy name for it);
+    2. the picture the brief says it replaces (its Canvas picture's name);
+    3. the most shared words between the new name plus the brief's words and each picture's file name plus its alt
+       text, when the best has at least 2 and at least 2 more than the next.
+    Returns (the link, the rule's words) or (None, why)."""
+    base = base_of(linked)
+    def stem(x): return os.path.basename(link_target_path(linked, x[1]))
+    names = {os.path.basename(new), deck_copy_name(linked, new)}
+    same = [x for x in links if stem(x) in names]
+    if len(same) == 1: return same[0], "it has the new picture's own name"
+    if replaces:
+        rn = {os.path.basename(replaces), deck_copy_name(linked, replaces)}
+        hit = [x for x in links if stem(x) in rn]
+        if len(hit) == 1: return hit[0], "the brief says it replaces that one"
+    # rule 3 only when the brief's words are given (the app from Ask 1080 on); an older app keeps its Choose card
+    want = (name_words(new, base) | name_words(words, base)) if words else set()
+    if want:
+        scored = []
+        for x in links:
+            lid = re.search(r'Id="([^"]+)"', x[0]).group(1)
+            pic = re.search(r'(?s)<p:pic>(?:(?!</p:pic>).)*?r:link="%s"' % re.escape(lid), body)
+            alt = re.search(r'descr="([^"]*)"', pic.group(0)) if pic else None
+            have = name_words(stem(x), base) | name_words(html.unescape(alt.group(1)) if alt else "", base)
+            scored.append((len(want & have), x))
+        scored.sort(key=lambda t: -t[0])
+        if scored and scored[0][0] >= 2 and (len(scored) == 1 or scored[0][0] >= scored[1][0] + 2):
+            return scored[0][1], "it shares the most words with the new picture (%d)" % scored[0][0]
+    return None, "no clear winner by name, by the brief or by shared words"
+
+def find_slide(data, n, subject):
+    """When slide n's title shares no word with the picture's subject and exactly one slide's title holds every word
+    of it (two words or more), that slide; else n. A brief's slide number goes stale once slides are added before it."""
+    order = slide_order(data); want = name_words(subject)
+    if len(want) < 2 or not 1 <= n <= len(order): return n
+    def tw(k): return name_words(slide_title(data[order[k - 1][1]].decode("utf-8", "ignore")))
+    if tw(n) & want: return n
+    hits = [k for k in range(1, len(order) + 1) if want <= tw(k)]
+    # a picture slide right after its slide repeats the title: the first of a run is the slide
+    hits = [k for k in hits if not (k - 1 in hits)]
+    return hits[0] if len(hits) == 1 else n
+
+def find_deck(folder, words, limit=3):
+    """Ask 1080: the slides of one class's Linked decks that best match a picture whose brief names no deck, by plain
+    words (no AI): 2 points for each of its words in a slide's title, 1 for each in the slide's other text. Only the
+    class folder given is read, never another class. clear is True when the best has 4 points or more and at least
+    twice the next. Returns dict(clear, best=[{deck, slide, title, score}])."""
+    want = name_words(words)
+    rows = []
+    if not want: return dict(clear=False, best=[])
+    for d in decks(folder, r"-Linked\.pptx$"):
+        try: _, data = read(d)
+        except Exception: continue
+        for n, (_, sx) in enumerate(slide_order(data), 1):
+            x = data.get(sx, b"").decode("utf-8", "ignore"); title = slide_title(x)
+            if REF_MARK in x: continue
+            tw = name_words(title); bw = name_words(" ".join(html.unescape(t) for t in re.findall(r"<a:t>([^<]*)</a:t>", x)))
+            sc = 2 * len(want & tw) + len(want & (bw - tw))
+            if sc: rows.append(dict(deck=d, slide=n, title=title, score=sc))
+    rows.sort(key=lambda r: (-r["score"], r["deck"], r["slide"]))
+    # a picture slide right after its slide repeats it: keep the first of a run
+    best = []
+    for r in rows:
+        if any(b["deck"] == r["deck"] and abs(b["slide"] - r["slide"]) == 1 and b["title"] == r["title"] for b in best): continue
+        best.append(r)
+        if len(best) == limit: break
+    clear = bool(best) and best[0]["score"] >= 4 and (len(best) == 1 or best[0]["score"] >= 2 * best[1]["score"])
+    return dict(clear=clear, best=best)
+
 # ---------------------------------------------------------------- addpics
 
 def slide_size(data):
@@ -466,33 +591,88 @@ def strip(linked):
         st = os.stat(linked); write(linked, infos, data); os.utime(linked, (st.st_atime, st.st_mtime))
     return dict(linked=linked, slides_removed=refs, readme=note_path(linked))
 
-def resize_body(body, xfrm, title_y, keep_y=False):
+def xfrm_box(sp):
+    """(x, y, cx, cy) of the first a:off and a:ext in a shape or an xfrm, whatever attributes the xfrm carries (rot,
+    flipH, flipV) and whatever comes between them; None when either is missing (Ask 1080, Fri Nov 20 2026)"""
+    m = re.search(r"(?s)<a:xfrm\b[^>]*>(.*?)</a:xfrm>", sp)
+    inner = m.group(1) if m else sp
+    o = re.search(r'<a:off\b(?=[^>]*\bx="(-?\d+)")(?=[^>]*\by="(-?\d+)")[^>]*/>', inner)
+    e = re.search(r'<a:ext\b(?=[^>]*\bcx="(-?\d+)")(?=[^>]*\bcy="(-?\d+)")[^>]*/>', inner)
+    return (int(o.group(1)), int(o.group(2)), int(e.group(1)), int(e.group(2))) if o and e else None
+
+def resize_body(body, xfrm, title_y, keep_y=False, H=6858000):
     """Moves the slide's body text into xfrm: its body placeholder, else (decks built from text boxes) the text box
     with the most words below the title"""
     def place(sp):
         x = xfrm
         g = geom(sp)
         if keep_y and g:   # a text box keeps its own top and height; only its width changes (subtitles above stay clear)
-            n = re.search(r'<a:off x="(\d+)" y="\d+"/><a:ext cx="(\d+)" cy="\d+"', xfrm)
-            x = '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (g[0], g[1], int(n.group(1)) + int(n.group(2)) - g[0], g[3])
+            n = xfrm_box(xfrm)
+            # Ask 1080 (Fri Nov 20 2026): the old pattern missed a negative height (a footer taken for the body) and the
+            # whole run stopped on a Python error; a box that cannot be read keeps the text box as it is
+            if not n or n[0] + n[2] - g[0] <= 0: return sp
+            x = '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (g[0], g[1], n[0] + n[2] - g[0], g[3])
         if re.search(r"<p:spPr\s*/>", sp): return re.sub(r"<p:spPr\s*/>", "<p:spPr>%s</p:spPr>" % x, sp, count=1)
         if "<a:xfrm" in sp: return re.sub(r"(?s)<a:xfrm.*?</a:xfrm>", x, sp, count=1)
         return sp.replace("<p:spPr>", "<p:spPr>" + x, 1)
     m = re.search(r'(?s)<p:sp>(?:(?!</p:sp>).)*?<p:ph (?:type="body" )?idx="1"[^>]*/>.*?</p:sp>', body)
     if m: return body[:m.start()] + place(m.group(0)) + body[m.end():]
-    m = text_body(body, title_y)
+    m = text_body(body, title_y, H)
     if m: return body[:m.start()] + place(m.group(0)) + body[m.end():]
     return body
 
-def text_body(body, title_y):
+def footer_band(g, H):
+    """True for a shape in the footer strip: its top in the lowest tenth of the slide"""
+    return g[1] >= H * 0.9
+
+def text_body(body, title_y, H=6858000):
     """The bullets of a slide built from text boxes: the text box with the most words below the title"""
     best = None
     for m in shapes(body):
         sp = m.group(0)
         if not sp.startswith("<p:sp>") or re.search(r'<p:ph [^>]*type="(title|ctrTitle)"', sp): continue
-        g = geom(sp); words = len(" ".join(re.findall(r"<a:t>([^<]*)</a:t>", sp)).split())
+        g = geom(sp) or xfrm_box(sp); words = len(" ".join(re.findall(r"<a:t>([^<]*)</a:t>", sp)).split())
+        # Ask 1080: the footer line ("DAPR 2000 | DAW: Your First Mix", near the bottom) is never the bullets (a table slide
+        # took it for its body, and its top below the slide's bottom made the run stop)
+        if g and footer_band(g, H): continue
         if g and g[1] >= title_y * 0.8 and words > 3 and (best is None or words > best[0]): best = (words, m)
     return best[1] if best else None
+
+def section_slide(body, H):
+    """True for a section title slide: its title sits in the middle of the slide or lower, not at the top (Ask 1080:
+    Interactive_Audio slide 18, "PART 3 / Modeling Space in Real Time", got a picture from a stale slide number)"""
+    for m in shapes(body):
+        if re.search(r'<p:ph [^>]*type="(title|ctrTitle)"', m.group(0)):
+            g = xfrm_box(m.group(0))
+            return bool(g) and g[1] > H * 0.25
+    return False
+
+def content_bottom(body, W, H, top=0):
+    """The lowest edge of what the slide shows under its title: every shape but the title, the footer strip and a
+    full-slide background (a table by its drawn height); 0 when there is nothing"""
+    low = 0
+    for sp in re.findall(r"(?s)<p:(?:sp|pic|graphicFrame|grpSp)>.*?</p:(?:sp|pic|graphicFrame|grpSp)>", body):
+        if re.search(r'<p:ph [^>]*type="(title|ctrTitle)"', sp): continue
+        g = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"/><a:ext cx="(\d+)" cy="(\d+)"/>', sp)
+        if not g: continue
+        ox, oy, ow, oh = (int(v) for v in g.groups())
+        if "<a:tbl>" in sp: oh = max(oh, table_height(sp))
+        if oy > H * 0.9 or ow * oh > W * H * 0.9: continue
+        if oy < top: continue   # a full height side bar or anything starting above the body is not what the picture goes under
+        low = max(low, oy + oh)
+    return low
+
+def table_height(sp):
+    """How tall a table draws: each row at least its own height, or one line of its largest text (1.2 line spacing)
+    plus its cell margins (91440 each side when a cell names none). Rows saved with h="0" (Ask 1080: DAW: Your First
+    Mix slide 11) have only their text to go by."""
+    total = 0
+    for tr in re.findall(r"(?s)<a:tr\b.*?</a:tr>", sp):
+        h = re.search(r'<a:tr h="(\d+)"', tr); h = int(h.group(1)) if h else 0
+        sz = max([int(v) for v in re.findall(r'\bsz="(\d+)"', tr)] or [1800])
+        mt = max([int(v) for v in re.findall(r'\bmarT="(\d+)"', tr)] or [45720]); mb = max([int(v) for v in re.findall(r'\bmarB="(\d+)"', tr)] or [45720])
+        total += max(h, int(sz / 100 * 1.2 * 12700) + mt + mb)
+    return total
 
 def add_pictures(linked, spec, archive=True, build=True):
     """Pictures onto one slide of a Linked deck (Adam, 2026-10-01: "Show a picture"). spec: {"slide": 7, "layout":
@@ -507,9 +687,18 @@ def add_pictures(linked, spec, archive=True, build=True):
     infos, data = read(linked)
     order = slide_order(data); n = spec["slide"]
     if not 1 <= n <= len(order): return dict(deck=linked, error="no slide %d" % n)
+    # Ask 1080: a picture the deck already shows is done, nothing written; a stale slide number follows the slide's title
+    if len(spec.get("pictures", [])) == 1:
+        on = already_on(data, linked, spec["pictures"][0]["src"], near=n)
+        if on: return dict(deck=linked, slide=n, already_on=on)
+        if spec.get("find_slide"):
+            k = find_slide(data, n, spec["pictures"][0].get("subject", ""))
+            if k != n: spec = dict(spec, slide=k, moved_from=n); n = k
     sx = order[n - 1][1]; body = data[sx].decode("utf-8"); rn = rels_name(sx); rels = data.get(rn, b"").decode("utf-8")
     base = base_of(linked); images = os.path.join(os.path.dirname(os.path.abspath(linked)), "Images")
     W, H = slide_size(data)
+    if section_slide(body, H):   # Ask 1080: a section title slide (a part divider) never gets a teaching picture
+        return dict(deck=linked, error="slide %d has no room: it is a section title slide" % n)
     pics = spec["pictures"]
     # the files, one per deck: Images/<Base>-<Subject>.<ext>
     names = []
@@ -526,7 +715,7 @@ def add_pictures(linked, spec, archive=True, build=True):
     if not re.search(r'<p:ph (?:type="body" )?idx="1"', body):
         # bullets in a text box: they start at their own top, not at the layout's or master's placeholder, which can
         # sit above a subtitle line (3340 The_Dolby_Atmos_Renderer slide 19, 2026-10-01)
-        tb = text_body(body, top); g = geom(tb.group(0)) if tb else None
+        tb = text_body(body, top, H); g = geom(tb.group(0)) if tb else None
         if g: top = max(top, g[1])
     bottom = H - int(H * 0.06); left = int(W * 0.06); right = W - int(W * 0.06)
     layout = spec.get("layout", "rows"); side = layout == "side"; below = layout == "below"; placed = layout == "place"
@@ -534,13 +723,16 @@ def add_pictures(linked, spec, archive=True, build=True):
         # the bullets stay on top; a wide picture (or two) goes under them, full width (a strip-shaped diagram)
         body_h = int((bottom - top) * spec.get("body_frac", 0.5))
         bx = '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (left, top, right - left, body_h)
-        body = resize_body(body, bx, top)
+        body = resize_body(body, bx, top, H=H)
         ptop = top + body_h + int(H * 0.02)
+        # Ask 1080: under everything the slide already shows (a table drawn taller than its frame, a text box that
+        # was not moved), never a fixed half of the space
+        ptop = max(ptop, content_bottom(body, W, H, top) + int(H * 0.02))
     if side:
         # the bullets stay, in the left part; the pictures go on the right (one or two, each with a short label)
         split_x = left + int((right - left) * 0.54)
         bx = '<a:xfrm><a:off x="%d" y="%d"/><a:ext cx="%d" cy="%d"/></a:xfrm>' % (left, top, split_x - left - int(W * 0.02), bottom - top)
-        body = resize_body(body, bx, top, keep_y=bt is None)
+        body = resize_body(body, bx, top, keep_y=bt is None, H=H)
     elif not below and not placed and spec.get("replace_body", True):
         body = re.sub(r'(?s)<p:sp>(?:(?!</p:sp>).)*?<p:ph (?:type="body" )?idx="1"[^>]*/>.*?</p:sp>', "", body, count=1)
     ids = [int(x) for x in re.findall(r'<p:cNvPr id="(\d+)"', body)] or [1]
@@ -602,6 +794,8 @@ def add_pictures(linked, spec, archive=True, build=True):
         g = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"/><a:ext cx="(\d+)" cy="(\d+)"/>', sp)
         if not g: continue
         ox, oy, ow, oh = (int(v) for v in g.groups())
+        # Ask 1080: a table's frame says less than it draws: its rows (and their text) set its real height
+        if "<a:tbl>" in sp: oh = max(oh, table_height(sp))
         if oy > H * 0.92 or ow * oh > W * H * 0.9: continue          # footer band, or a full-slide background
         for (px, py, pw_, ph_) in placed_boxes:
             if px < ox + ow - W * 0.01 and ox < px + pw_ - W * 0.01 and py < oy + oh - H * 0.01 and oy < py + ph_ - H * 0.01:
@@ -616,8 +810,9 @@ def add_pictures(linked, spec, archive=True, build=True):
     arch = os.path.join(os.path.dirname(os.path.abspath(linked)), "Archive"); os.makedirs(arch, exist_ok=True)
     keep = os.path.join(arch, "%s (before pictures %s).pptx" % (os.path.splitext(os.path.basename(linked))[0], datetime.datetime.now().strftime("%Y-%m-%d %H%M")))
     if archive and not os.path.exists(keep): shutil.copy2(linked, keep)
+    if archive and os.path.exists(keep): ARCHIVED.append(keep)   # Ask 1080: a failure after the write says the copy is there
     write(linked, infos, data)
-    return dict(deck=linked, slide=n, pictures=[x[0] for x in names], linked_now=len(listing), archived=keep if archive else None, embed=embed(linked) if build else None)
+    return dict(deck=linked, slide=n, moved_from=spec.get("moved_from"), pictures=[x[0] for x in names], linked_now=len(listing), archived=keep if archive else None, embed=embed(linked) if build else None)
 
 # ---------------------------------------------------------------- unpic
 
@@ -684,6 +879,8 @@ def picture_slide(linked, after, pic, archive=True, build=True):
     if is_open(linked): return dict(deck=linked, skipped="open in PowerPoint; close it and run again")
     infos, data = read(linked); order = slide_order(data)
     if not 1 <= after <= len(order): return dict(deck=linked, error="no slide %d" % after)
+    on = already_on(data, linked, pic["src"], near=after)
+    if on: return dict(deck=linked, slide=after, already_on=on)
     W, H = slide_size(data); sx = order[after - 1][1]; body = data[sx].decode("utf-8")
     # the slide may already have its picture slide right after it (2026-10-06: seven MIDI duplicates)
     if after < len(order):
@@ -712,6 +909,11 @@ def picture_slide(linked, after, pic, archive=True, build=True):
         oy, oh = int(g.group(2)), int(g.group(4))
         if oy >= H * 0.9: keep.append(sp)
         elif oy + oh <= H * 0.19: keep.append(sp); top = max(top, oy + oh)
+        # Ask 1080: a title placeholder whose top is in the top quarter comes along (PowerPoint's own title ends at 0.246)
+        elif oy < H * 0.25 and re.search(r'<p:ph [^>]*type="(title|ctrTitle)"', sp): keep.append(sp); top = max(top, oy + oh)
+    # Ask 1080: a section title slide (its title in the middle) gives a picture slide with no title: refused, so the card says so
+    if section_slide(body, H):
+        return dict(deck=linked, error="slide %d has no room: it is a section title slide, and a picture slide after it would have no title" % after)
     tree_open = re.search(r"(?s)<p:spTree>.*?(?:</p:grpSpPr>|<p:grpSpPr/>)", body).group(0)
     new = body[:body.index("<p:spTree>")] + tree_open + "".join(keep) + "</p:spTree>" + body[body.index("</p:spTree>") + len("</p:spTree>"):]
     new = re.sub(r'<p:cSld name="[^"]*">', "<p:cSld>", new)
@@ -761,12 +963,13 @@ def picture_slide(linked, after, pic, archive=True, build=True):
     arch = os.path.join(os.path.dirname(os.path.abspath(linked)), "Archive"); os.makedirs(arch, exist_ok=True)
     keepf = os.path.join(arch, "%s (before pictures %s).pptx" % (os.path.splitext(os.path.basename(linked))[0], datetime.datetime.now().strftime("%Y-%m-%d %H%M")))
     if archive and not os.path.exists(keepf): shutil.copy2(linked, keepf)
+    if archive and os.path.exists(keepf): ARCHIVED.append(keepf)   # Ask 1080: a failure after the write says the copy is there
     write(linked, infos, data)
     return dict(deck=linked, new_slide=after + 1, picture=name, linked_now=len(listing), slide_refs=refs, embed=embed(linked) if build else None)
 
 # ---------------------------------------------------------------- unpicslide
 
-def remove_picture_slide(linked, slide, build=True):
+def remove_picture_slide(linked, slide, build=True, subject=None):
     """Takes out a picture slide that picslide made (one linked picture, nothing else but the copied title and
     footer) and moves every later slide's page number footer back up one. The reverse of picture_slide."""
     if is_open(linked): return dict(deck=linked, skipped="open in PowerPoint; close it and run again")
@@ -775,6 +978,10 @@ def remove_picture_slide(linked, slide, build=True):
     W, H = slide_size(data); rid, part = order[slide - 1]; body = data[part].decode("utf-8")
     rels = data.get(rels_name(part), b"").decode("utf-8")
     if body.count("<p:pic>") != 1 or 'Id="rIdLk1"' not in rels: return dict(deck=linked, error="slide %d is not a picture slide made by picslide" % slide)
+    if subject:   # Ask 1080: an undo names its picture: the slide's one link must be Images/<Base>-<Subject>.*, else nothing is taken out
+        lk = re.search(r'<Relationship (?=[^>]*Id="rIdLk1")[^>]*Target="([^"]+)"', rels)
+        got = os.path.splitext(os.path.basename(link_target_path(linked, lk.group(1))))[0] if lk else ""
+        if got != "%s-%s" % (base_of(linked), subject): return dict(deck=linked, error="slide %d does not show %s-%s, so it was left in" % (slide, base_of(linked), subject))
     def pagenum(xml, old, new):
         def fix(m):
             sp = m.group(0); g = re.search(r'<a:off x="-?\d+" y="(\d+)"', sp)
@@ -1039,7 +1246,7 @@ def archive_freed(results):
             shutil.move(f, os.path.join(arch, os.path.basename(f))); moved.append(f)
     return moved
 
-def place(linked, slide, new, old=None):
+def place(linked, slide, new, old=None, replaces=None, words=""):
     """Points one picture on a slide at a new file (in Images): the link whose file is `old`, else the slide's only link,
     else its one link into GitHub. The old file is never written over; the Embedded deck is built again."""
     if is_open(linked): return dict(linked=linked, skipped="open in PowerPoint; close it and run again")
@@ -1049,9 +1256,16 @@ def place(linked, slide, new, old=None):
     rn = rels_name(order[slide - 1]); rels = data.get(rn, b"").decode("utf-8")
     links = [(r, re.search(r'Target="([^"]+)"', r).group(1)) for r in re.findall(r"<Relationship [^>]*/>", rels)
              if 'relationships/image"' in r and 'TargetMode="External"' in r]
+    on = already_on(data, linked, new, near=slide)
+    if on and not old: return dict(linked=linked, slide=slide, already_on=on)   # Ask 1080: the deck shows it already
     pick = [x for x in links if old and os.path.abspath(link_target_path(linked, x[1])) == os.path.abspath(old)] or \
            (links if len(links) == 1 else [x for x in links if is_github(link_target_path(linked, x[1]))])
-    if len(pick) != 1: return dict(error="slide %d has %d pictures that could be the one; name it with --old" % (slide, len(links)))
+    rule = None
+    if len(pick) != 1 and len(links) >= 2 and not old:
+        # Ask 1080: two or more pictures: the clear winner by name, by the brief, or by shared words (pick_replaced)
+        win, rule = pick_replaced(linked, data[order[slide - 1]].decode("utf-8", "ignore"), links, new, replaces, words)
+        pick = [win] if win else pick
+    if len(pick) != 1: return dict(error="slide %d has %d pictures that could be the one; name it with --old" % (slide, len(links)), tried=rule)
     r, t = pick[0]; was = link_target_path(linked, t)
     # A brief's picture keeps its brief name (the Images to Fix list finds it there); the deck links a copy named
     # Images/<Base>-<name>, as every deck picture is named (2026-10-03: 79 approved slide pictures had brief names only)
@@ -1063,8 +1277,24 @@ def place(linked, slide, new, old=None):
         if not os.path.exists(named): os.makedirs(images, exist_ok=True); shutil.copy2(new, named)
         new = named
     data[rn] = rels.replace(r, r.replace('Target="%s"' % t, 'Target="%s"' % mirror_link(new))).encode("utf-8")
-    refresh_reference(data, linked); write(linked, infos, data)
-    return dict(linked=linked, slide=slide, was=was, now=os.path.abspath(new), embed=embed(linked))
+    refresh_reference(data, linked)
+    keep = None
+    if rule:   # Ask 1080: the app picked which picture this replaces: the deck goes to Archive first, as add_pictures does
+        keep = archive_copy(linked, "before replacing a picture")
+        if not keep: return dict(error="the deck could not be copied to Archive first, so nothing was changed")
+    write(linked, infos, data)
+    return dict(linked=linked, slide=slide, was=was, now=os.path.abspath(new), chosen_by=rule, archived=keep, embed=embed(linked))
+
+def archive_copy(linked, why):
+    """The deck as it is now, copied to its Archive folder (never over another copy); the copy's path, or None"""
+    arch = os.path.join(os.path.dirname(os.path.abspath(linked)), "Archive")
+    try:
+        os.makedirs(arch, exist_ok=True)
+        stem = "%s (%s %s)" % (os.path.splitext(os.path.basename(linked))[0], why, datetime.datetime.now().strftime("%Y-%m-%d %H%M%S"))
+        keep = os.path.join(arch, stem + ".pptx"); k = 2
+        while os.path.exists(keep): keep = os.path.join(arch, "%s %d.pptx" % (stem, k)); k += 1
+        shutil.copy2(linked, keep); ARCHIVED.append(keep); return keep
+    except OSError: return None
 
 def decks(target, pattern):
     if target.lower().endswith(".pptx"): return [target]
@@ -1074,9 +1304,26 @@ def decks(target, pattern):
         if os.path.basename(root) == "Presentations": out += [os.path.join(root, f) for f in files if re.search(pattern, f) and not f.startswith("~$")]
     return sorted(out)
 
-if __name__ == "__main__":
+ERROR_LOG = os.path.expanduser("~/Library/Logs/Canvas Builder/deck_pair errors.log")
+
+def plain_failure(cmd, exc):
+    """Ask 1080: a Python error never reaches a card. The full traceback goes to the log; the card gets one sentence."""
+    import traceback
+    try:
+        os.makedirs(os.path.dirname(ERROR_LOG), exist_ok=True)
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write("%s  deck_pair.py %s\n%s\n" % (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), " ".join(sys.argv[1:]), traceback.format_exc()))
+    except OSError: pass
+    if WROTE:
+        return "the deck tool hit a problem it could not handle after it had saved the deck, so the deck may have changed; " + (
+            "its earlier copy is in the Presentations Archive folder" if ARCHIVED else "check the deck before using it") + " (details in the deck tool log)"
+    return "the deck tool hit a problem it could not handle on this slide, so the deck was left as it was (details in the deck tool log)"
+
+def main(a):
     a = sys.argv[1:]
     if a[:1] == ["sync"]: print(json.dumps([sync_mirror()])); sys.exit(0)
+    if a[:1] == ["finddeck"]:      # finddeck <one class's folder> <words>
+        print(json.dumps([find_deck(a[1], " ".join(a[2:]))], indent=1)); sys.exit(0)
     if a[:1] == ["unique"]: print(json.dumps(unique(a[1] if len(a) > 1 else LINKS_ROOT), indent=1)); sys.exit(0)
     if len(a) < 2 or a[0] not in ("split", "embed", "status", "verify", "clean", "uncopy", "strip", "addpics", "mirror", "place", "picslide", "unpic", "unpicslide"): print(__doc__); sys.exit(2)
     t = a[1]
@@ -1086,8 +1333,8 @@ if __name__ == "__main__":
     elif a[0] == "strip": res = [strip(d) for d in decks(t, r"-Linked\.pptx$")]
     elif a[0] == "unpic":          # unpic <Linked.pptx> <slide> <Subject>
         res = [remove_picture(a[1], int(a[2]), a[3])]
-    elif a[0] == "unpicslide":     # unpicslide <Linked.pptx> <slide>
-        res = [remove_picture_slide(a[1], int(a[2]))]
+    elif a[0] == "unpicslide":     # unpicslide <Linked.pptx> <slide> [<Subject>: only when the slide shows Images/<Base>-<Subject>.*]
+        res = [remove_picture_slide(a[1], int(a[2]), subject=a[3] if len(a) > 3 else None)]
     elif a[0] == "picslide":       # picslide <Linked.pptx> <after slide> <spec.json {"src","subject","alt"}>
         res = [picture_slide(a[1], int(a[2]), json.load(open(a[3], encoding="utf-8")))]
     elif a[0] == "addpics":
@@ -1105,8 +1352,14 @@ if __name__ == "__main__":
         srcs = json.load(open(SOURCES)) if os.path.exists(SOURCES) else {}
         res = [mirror_deck(d, "--dry" in a, srcs) for d in decks(t, r"-Linked\.pptx$")]
         if "--dry" not in a: res.append(dict(archived=archive_freed(res)))
-    elif a[0] == "place":
-        res = [place(t, int(a[2]), a[3], a[a.index("--old") + 1] if "--old" in a else None)]
+    elif a[0] == "place":          # place <Linked.pptx> <slide> <new> [--old <file>] [--replaces <name>] [--words <brief words>]
+        def opt(k): return a[a.index(k) + 1] if k in a and a.index(k) + 1 < len(a) else None
+        res = [place(t, int(a[2]), a[3], opt("--old"), opt("--replaces"), opt("--words") or "")]
     elif a[0] == "status": res = [pair_state(d) for d in decks(t, r"-Linked\.pptx$")]
     else: res = [verify(d) for d in decks(t, r"-Linked\.pptx$")]
     print(json.dumps(res, indent=1))
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except Exception as e:
+        print(json.dumps([dict(error=plain_failure(sys.argv[1:2], e))], indent=1)); sys.exit(0)
